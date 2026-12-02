@@ -13,6 +13,8 @@ const actionStyles: Record<Row["action"], string> = {
     deleted: "bg-red-50 text-red-700",
 };
 
+const entityLabels = { incentive: "Incentive", theme: "Theme", setting: "Setting" } as const;
+
 // Who changed what, newest first. showItem names (and links) the incentive or
 // theme on each row, for the Activity page; an item's own page leaves it out.
 export function ChangeHistory({ rows, showItem = false }: { rows: Row[]; showItem?: boolean }) {
@@ -24,7 +26,10 @@ export function ChangeHistory({ rows, showItem = false }: { rows: Row[]; showIte
         <ul className="divide-y divide-zinc-100">
             {rows.map((row) => {
                 const fields = parseFields(row.details);
-                const href = `/${row.entityType === "incentive" ? "incentives" : "themes"}/${row.entityId}`;
+                const href =
+                    row.entityType === "setting"
+                        ? "/settings"
+                        : `/${row.entityType === "incentive" ? "incentives" : "themes"}/${row.entityId}`;
                 return (
                     <li key={row.id} className="flex flex-col gap-1 px-5 py-3 text-sm">
                         <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
@@ -33,7 +38,7 @@ export function ChangeHistory({ rows, showItem = false }: { rows: Row[]; showIte
                             </span>
                             {showItem && (
                                 <span className="text-zinc-900">
-                                    <span className="text-zinc-500">{row.entityType === "incentive" ? "Incentive" : "Theme"} </span>
+                                    <span className="text-zinc-500">{entityLabels[row.entityType]} </span>
                                     {deleted.has(`${row.entityType}:${row.entityId}`) ? (
                                         <span className="font-medium">{row.entityName}</span>
                                     ) : (

@@ -1,7 +1,8 @@
 import { withBasePath } from "./base-path";
 import { CONTENT_WIDTH, EMAIL_WIDTH, GUTTER, HERO_HEIGHT, TIER_LAYOUT, type Tier } from "./email-layout";
 import { DEFAULT_COLOR_SCHEME, getColorScheme, type Palette } from "./color-schemes";
-import type { Agent, Incentive, QuoteEmailData, QuoteLayer, Quote } from "./types";
+import { legKindLabels } from "./tiers";
+import type { Agent, Incentive, PriceLine, QuoteEmailData, QuoteLayer, Quote } from "./types";
 
 const FONT = "font-family:Arial,Helvetica,sans-serif;";
 
@@ -165,9 +166,28 @@ function header(agent: Agent, logoSrc: string, palette: Palette): string {
     </tr>`;
 }
 
+// The trip summary, in a tinted box after the note to the guest and before
+// the quotes, so it sets up what they're about to compare.
+function tripSummary(summary: string, palette: Palette): string {
+    if (!summary.trim()) return "";
+    return `
+    <tr>
+        <td class="pad" style="padding:20px ${GUTTER}px 0;">
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                    <td bgcolor="${palette.accentSoft}" style="padding:16px 20px;border-left:4px solid ${palette.accent};border-radius:8px;${FONT}">
+                        <p style="margin:0 0 6px;font-size:12px;line-height:16px;font-weight:bold;letter-spacing:1px;text-transform:uppercase;color:${palette.accent};">Your trip at a glance</p>
+                        <p style="margin:0;font-size:15px;line-height:24px;color:${COLORS.text};">${escMultiline(summary.trim())}</p>
+                    </td>
+                </tr>
+            </table>
+        </td>
+    </tr>`;
+}
+
 // The banner is HERO_HEIGHT tall (libs/email-layout.ts); uploaded
 // theme banners are cropped to that shape (libs/images.ts).
-function intro(guestName: string, heroSrc: string | undefined, palette: Palette): string {
+function intro(guestName: string, summary: string, heroSrc: string | undefined, palette: Palette): string {
     const hero = heroSrc
         ? `
     <tr>
@@ -187,7 +207,7 @@ function intro(guestName: string, heroSrc: string | undefined, palette: Palette)
                 reserve whichever one feels right.
             </p>
         </td>
-    </tr>`;
+    </tr>${tripSummary(summary, palette)}`;
 }
 
 type IncentiveStyle = {
@@ -254,6 +274,109 @@ type CardStyle = {
     priceNoteColor?: string;
 };
 
+// A leg's details, one fact per line as agents (and Claude) write them, e.g.
+// each flight of a connection on its own line. Layover lines are lighter and
+// in italics, so the flights themselves stand out. Separated with <br>,
+// which every client keeps (classic Outlook ignores display:block on spans).
+function detailLines(details: string): string {
+    return details
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) =>
+            /\b(layover|connection|stopover)\b/i.test(line)
+                ? `<span style="font-style:italic;opacity:0.8;">${esc(line)}</span>`
+                : esc(line),
+        )
+        .join("<br>");
+}
+
+// What the quote is made of. A quote with one leg reads as it always has (a
+// resort stay): its details under the trip's dates, with its name too when it
+// isn't already the card's title. A trip of several legs (a cruise, then a
+// hotel, then the flight home) lists each one with its kind and dates, so the
+// guest sees the whole trip in order.
+function itinerary(quote: QuoteLayer, style: CardStyle): string {
+    const legs = quote.legs;
+    if (legs.length === 1) {
+        const [leg] = legs;
+        const name = leg.title.trim() && leg.title.trim() !== quote.title.trim()
+            ? `<p style="margin:0 0 2px;font-size:14px;line-height:22px;font-weight:bold;color:${style.textColor};">${esc(leg.title.trim())}</p>`
+            : "";
+        const details = leg.details.trim()
+            ? `<p style="margin:0;font-size:14px;line-height:22px;color:${style.mutedColor};">${detailLines(leg.details)}</p>`
+            : "";
+        return name + details;
+    }
+
+    const rows = legs
+        .map(
+            (leg, i) => `
+                <tr>
+                    <td valign="top" style="padding:${i === 0 ? 0 : 12}px 0 0;">
+                        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                            <tr>
+                                <td style="border-left:3px solid ${style.badgeColor};padding:2px 0 2px 12px;${FONT}font-size:14px;line-height:21px;color:${style.mutedColor};">
+                                    <span style="font-size:11px;font-weight:bold;letter-spacing:1px;text-transform:uppercase;color:${style.priceNoteColor ?? style.badgeColor};">${esc(legKindLabels[leg.kind])} · ${esc(leg.dates)}</span><br>
+                                    <strong style="color:${style.textColor};">${esc(leg.title.trim())}</strong>${
+                                        leg.details.trim() ? `<br>${detailLines(leg.details)}` : ""
+                                    }
+                                </td>
+                            </tr>
+                        </table>
+                    </td>
+                </tr>`,
+        )
+        .join("");
+
+    return `
+                        <p style="margin:14px 0 10px;font-size:12px;line-height:16px;font-weight:bold;letter-spacing:1px;text-transform:uppercase;color:${style.mutedColor};">Your itinerary</p>
+                        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">${rows}
+                        </table>`;
+}
+
+// The lines the total is made of (required for legal reasons), above it, with
+// a rule between them and the total: each part of the trip with its subtotal
+// and, under it in smaller grey text, the lines that make it up; then any
+// charges not tied to one part. Every amount is in the total's currency: a
+// charge made in the other one shows converted, without the conversion.
+function priceBreakdown(quote: QuoteLayer, style: CardStyle): string {
+    const currency = quote.price.currency;
+    const amount = (value: number) => esc(formatPrice({ price: value, currency }));
+    const row = (label: string, value: number, top: number) => `
+                                        <tr>
+                                            <td style="padding:${top}px 12px 2px 0;${FONT}font-size:14px;line-height:20px;color:${style.textColor};">${esc(label)}</td>
+                                            <td align="right" valign="top" style="padding:${top}px 0 2px;${FONT}font-size:14px;line-height:20px;color:${style.textColor};white-space:nowrap;">${amount(value)}</td>
+                                        </tr>`;
+    const subRow = (line: PriceLine) => `
+                                        <tr>
+                                            <td style="padding:0 12px 1px 12px;${FONT}font-size:12px;line-height:18px;color:${style.mutedColor};">${esc(line.label)}</td>
+                                            <td align="right" valign="top" style="padding:0 0 1px;${FONT}font-size:12px;line-height:18px;color:${style.mutedColor};white-space:nowrap;">${amount(line.amount)}</td>
+                                        </tr>`;
+
+    const priced = quote.legs.filter((leg) => leg.priceLines?.length);
+    const parts = priced
+        .map((leg, i) => {
+            const lines = leg.priceLines!;
+            const subtotal = lines.reduce((sum, line) => sum + line.amount, 0);
+            const top = i === 0 ? 2 : 8;
+            // A part priced in one line needs no sublines.
+            if (lines.length === 1) return row(leg.title.trim(), subtotal, top);
+            return row(leg.title.trim(), subtotal, top) + lines.map(subRow).join("");
+        })
+        .join("");
+    const others = quote.priceLines
+        .map((line, i) => row(line.label, line.amount, priced.length && i === 0 ? 8 : 2))
+        .join("");
+    if (!parts && !others) return "";
+    return `
+                                    <span style="font-size:12px;letter-spacing:1px;text-transform:uppercase;color:${style.mutedColor};">Price breakdown</span>
+                                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:6px 0 0;">${parts}${others}
+                                        <tr><td colspan="2" style="padding:10px 0 0;border-bottom:1px solid ${style.mutedColor};font-size:0;line-height:0;">&nbsp;</td></tr>
+                                        <tr><td colspan="2" style="padding:12px 0 0;font-size:0;line-height:0;">&nbsp;</td></tr>
+                                    </table>`;
+}
+
 // `priceNote` is an optional line under the price, e.g. how much more than
 // the original quote this one is.
 function quoteCard(quote: QuoteLayer, style: CardStyle, priceNote?: string): string {
@@ -273,9 +396,7 @@ function quoteCard(quote: QuoteLayer, style: CardStyle, priceNote?: string): str
     const duration = quote.duration.trim()
         ? `<p style="margin:0 0 6px;font-size:14px;line-height:22px;font-weight:bold;color:${style.textColor};">${esc(quote.duration.trim())}</p>`
         : "";
-    const description = quote.description.trim()
-        ? `<p style="margin:0;font-size:14px;line-height:22px;color:${style.mutedColor};">${escMultiline(quote.description.trim())}</p>`
-        : "";
+    const description = itinerary(quote, style);
 
     // A full-width band across the top of the card, e.g. "Most popular".
     const ribbon = style.ribbon
@@ -290,8 +411,8 @@ function quoteCard(quote: QuoteLayer, style: CardStyle, priceNote?: string): str
     // classic Outlook leaves a white seam between a spacer and the table after
     // it (visible on dark cards).
     const panel = style.priceBackground;
-    const price = `
-                                    <span style="font-size:12px;letter-spacing:1px;text-transform:uppercase;color:${style.mutedColor};">Total for your stay</span><br>
+    const price = `${priceBreakdown(quote, style)}
+                                    <span style="font-size:12px;letter-spacing:1px;text-transform:uppercase;color:${style.mutedColor};">Total for your trip</span><br>
                                     <span style="font-size:${style.priceSize}px;line-height:1.2;font-weight:bold;color:${style.titleColor};">${esc(formatPrice(quote.price))}</span>${
                                         priceNote
                                             ? `<br><span style="font-size:14px;line-height:22px;font-weight:bold;color:${style.priceNoteColor ?? style.badgeColor};">${esc(priceNote)}</span>`
@@ -516,7 +637,7 @@ export function renderQuoteEmail(
                 <td align="center" style="padding:24px 0;">
                     <table class="container" role="presentation" width="${EMAIL_WIDTH}" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="width:${EMAIL_WIDTH}px;">
                         ${header(data.agent, logoSrc, palette)}
-                        ${intro(data.guestName, heroSrc, palette)}
+                        ${intro(data.guestName, data.summary, heroSrc, palette)}
                         ${spacer(24)}
                         ${quoteCard(data.promo, styles.promo)}
                         ${spacer(24)}

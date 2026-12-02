@@ -7,8 +7,8 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { db } from "@/db";
 import { getAgent, getEmail, getTheme } from "@/db/queries";
-import { agent, email, guest, incentive, incentiveType, quoteLayer, theme, upload } from "@/db/schema";
-import { prepareIcon, prepareThemeImage } from "@/libs/images";
+import { agent, appSetting, email, guest, incentive, incentiveType, quoteDraft, quoteLayer, theme, upload } from "@/db/schema";
+import { parseCrop, prepareIcon, prepareThemeImage } from "@/libs/images";
 import {
     CODE_MAX,
     DESCRIPTION_MAX,
@@ -35,17 +35,23 @@ import {
 } from "@/libs/themes";
 import {
     currencies,
+    legKinds,
     logoSrc,
     quoteTypes,
+    singleDayKinds,
     tierImageSlots,
     tierLabels,
     tierPlaceholders,
     type Currency,
     type QuoteType,
 } from "@/libs/tiers";
-import { MAX_NIGHTS, formatStay, isIsoDate } from "@/libs/stay";
-import type { Incentive, QuoteEmailData, QuoteLayer } from "@/libs/types";
-import { isProfileNum, parsePriceCents } from "@/libs/validation";
+import { MAX_NIGHTS, formatSpan, isIsoDate, nightsBetween, toIsoDate } from "@/libs/stay";
+import type { Incentive, LegKind, QuoteEmailData, QuoteLayer } from "@/libs/types";
+import { isProfileNum, parseAmountCents } from "@/libs/validation";
+import type { StoredLeg, StoredPriceLine } from "@/db/schema";
+import { ClaudeError, PASTE_MAX, fillFromText, writeSummary, type QuoteFill } from "@/libs/claude";
+import { reviveSavedQuote } from "@/libs/quote-draft";
+import { DEFAULT_USD_TO_CAD, convertCents, formatRate, parseRate } from "@/libs/exchange";
 
 // Every action checks for a signed-in, allowed Microsoft account first.
 // Actions are reachable by anyone who can send a POST, so proxy.ts alone isn't enough.
@@ -66,6 +72,11 @@ function formValues(formData: FormData): Record<string, string | string[]> {
     return values;
 }
 
+// The trip summary under the banner: a few sentences.
+const SUMMARY_MAX = 1000;
+// All of the form sent to Claude for the summary, pasted text included.
+const SUMMARY_CONTEXT_MAX = 120_000;
+
 const isEmail = (value: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 
 // Unambiguous characters only (no 0/O, 1/I/L), e.g. "K7QM-3XWD-9PTA".
@@ -85,17 +96,148 @@ async function siteOrigin(): Promise<string> {
 }
 
 type TierInput = {
+    // The total: the sum of every leg's price lines and priceLines.
     priceCents: number;
+    // Charges not tied to one part of the trip.
+    priceLines: StoredPriceLine[];
     currency: Currency;
     title: string;
+    legs: StoredLeg[];
+    // The whole trip: first leg's start to the last leg's end.
     nights: number;
     checkIn: string;
     checkOut: string;
     // Nights and dates as shown in the email, e.g. "5 nights · Mar 12–17, 2027".
     duration: string;
-    description: string;
     incentiveIds: string[];
 };
+
+// Values of a field that repeats once per leg or breakdown line, in the
+// order they're on the page.
+const all = (formData: FormData, name: string) => formData.getAll(name).map((v) => String(v).trim());
+
+// A tier's legs from the form (`${type}.leg.*`, one of each per leg), each
+// with its price lines (`${type}.leg.<index>.line.*`), which it needs.
+function readLegs(
+    formData: FormData,
+    type: QuoteType,
+    readLines: LineReader,
+): { legs: StoredLeg[] } | { error: string } {
+    const field = (name: string) => all(formData, `${type}.leg.${name}`);
+    const [kinds, titles, starts, ends, details] = ["kind", "title", "start", "end", "details"].map(field);
+    const label = tierLabels[type];
+    if (kinds.length === 0) return { error: `Add at least one part of the trip to the ${label} quote.` };
+
+    const legs: StoredLeg[] = [];
+    for (let i = 0; i < kinds.length; i++) {
+        const where = kinds.length === 1 ? `the ${label} quote` : `part ${i + 1} of the ${label} quote`;
+        const kind = kinds[i] as LegKind;
+        if (!legKinds.includes(kind)) return { error: `Pick what kind of travel ${where} is.` };
+        const title = titles[i] ?? "";
+        if (!title) return { error: `Enter a name for ${where} (e.g. the hotel, ship or flight).` };
+        const startDate = starts[i] ?? "";
+        // A single-day leg has one date, so it ends the day it starts.
+        const endDate = singleDayKinds.includes(kind) ? startDate : (ends[i] ?? "");
+        if (!isIsoDate(startDate) || !isIsoDate(endDate)) {
+            return { error: `Pick the ${singleDayKinds.includes(kind) ? "date" : "dates"} for ${where}.` };
+        }
+        if (!singleDayKinds.includes(kind) && endDate <= startDate) {
+            return { error: `The end date of ${where} must be after its start date.` };
+        }
+        // A part whose price is part of another's (the flight home of a
+        // round-trip fare) has none of its own, and is left out of the breakdown.
+        if (formData.get(`${type}.leg.${i}.included`) === "1") {
+            legs.push({ kind, title, startDate, endDate, details: details[i] ?? "", priceLines: [] });
+            continue;
+        }
+        const priceLines = readLines(`${type}.leg.${i}.line`, `${where}'s price`);
+        if ("error" in priceLines) return priceLines;
+        if (priceLines.lines.length === 0) {
+            return { error: `Enter the price of ${where}, or tick that it's included in another part's.` };
+        }
+        legs.push({ kind, title, startDate, endDate, details: details[i] ?? "", priceLines: priceLines.lines });
+    }
+    if (legs.every((leg) => !leg.priceLines?.length)) {
+        return { error: `Enter the price of at least one part of the ${label} quote.` };
+    }
+    return { legs };
+}
+
+// Reads one list of price lines (`${name}.label`, `.amount`, `.currency`);
+// `what` names the list in errors, e.g. "part 2 of the Base quote's price".
+type LineReader = (name: string, what: string) => { lines: StoredPriceLine[] } | { error: string };
+
+// Price lines in the quote's currency. Lines left completely empty are
+// skipped; the rest need a label and an amount. A line charged in the other
+// currency is converted at the quote's rate (`${type}.rate`), keeping its
+// original amount for the email.
+function priceLineReader(formData: FormData, type: QuoteType, currency: Currency): LineReader {
+    const label = tierLabels[type];
+    let usdToCad: number | null | undefined;
+    return (name, what) => {
+        const labels = all(formData, `${name}.label`);
+        const amounts = all(formData, `${name}.amount`);
+        const lineCurrencies = all(formData, `${name}.currency`);
+        const lines: StoredPriceLine[] = [];
+        for (let i = 0; i < labels.length; i++) {
+            const [lineLabel, amount] = [labels[i], amounts[i] ?? ""];
+            if (!lineLabel && !amount) continue;
+            if (!lineLabel) return { error: `Name each line of ${what} (e.g. "Taxes & fees").` };
+            const amountCents = parseAmountCents(amount);
+            if (amountCents === null) {
+                return { error: `Enter "${lineLabel}" in ${what} as a dollar amount, e.g. 1299.50 (or -150 for a discount).` };
+            }
+            // Lines from a form before lines had currencies are in the quote's.
+            const lineCurrency = (currencies as readonly string[]).includes(lineCurrencies[i]) ? (lineCurrencies[i] as Currency) : currency;
+            if (lineCurrency === currency) {
+                lines.push({ label: lineLabel, amountCents });
+                continue;
+            }
+            usdToCad ??= parseRate(text(formData, `${type}.rate`));
+            if (usdToCad === null) {
+                return { error: `Enter the ${label} quote's exchange rate (1 USD = how many CAD, e.g. 1.30), for its ${lineCurrency} charges.` };
+            }
+            lines.push({
+                label: lineLabel,
+                amountCents: convertCents(amountCents, lineCurrency, currency, usdToCad),
+                original: { amountCents, currency: lineCurrency, usdToCad },
+            });
+        }
+        return { lines };
+    };
+}
+
+export type RateState = { error?: string; saved?: boolean };
+
+// Sets the exchange rate new quotes start with, for everyone (Settings).
+// Quotes already made keep the rate they were made with.
+export async function saveExchangeRate(_prev: RateState, formData: FormData): Promise<RateState> {
+    const account = await requireAccount();
+    const rate = parseRate(text(formData, "usdToCad"));
+    if (rate === null) return { error: "Enter the rate as CAD for 1 USD, between 0.5 and 3, e.g. 1.30." };
+    const value = formatRate(rate);
+    const [existing] = await db.select({ value: appSetting.value }).from(appSetting).where(eq(appSetting.key, "usdToCad"));
+    const before = existing?.value ?? formatRate(DEFAULT_USD_TO_CAD);
+    if (before === value) return { saved: true };
+    const change: Change = {
+        entityType: "setting",
+        entityId: "usdToCad",
+        entityName: "Exchange rate (1 USD in CAD)",
+        action: "edited",
+        fields: [{ field: "Rate", from: before, to: value }],
+    };
+    await db.transaction(async (tx) => {
+        await tx
+            .insert(appSetting)
+            .values({ key: "usdToCad", value })
+            .onConflictDoUpdate({ target: appSetting.key, set: { value, updatedAt: new Date() } });
+        await recordChange(tx, account, change);
+    });
+    printChange(account, change);
+    revalidatePath("/");
+    refresh();
+    return { saved: true };
+}
 
 // An empty file input still submits a nameless, empty File.
 function uploadedFile(formData: FormData, name: string): File | null {
@@ -130,41 +272,44 @@ async function buildQuoteEmail(formData: FormData) {
     };
     const tierImageSrc = (type: QuoteType) => pictures[tierImageSlots[type]];
 
+    const summary = text(formData, "summary");
+    if (summary.length > SUMMARY_MAX) return failed(`Keep the trip summary to ${SUMMARY_MAX} characters or fewer.`);
+
     const tiers = {} as Record<QuoteType, TierInput>;
     for (const type of quoteTypes) {
         const label = tierLabels[type];
-        const priceCents = parsePriceCents(text(formData, `${type}.price`));
-        if (priceCents === null) {
-            return failed(`Enter the ${label} price as a dollar amount, e.g. 1299 or 1,299.50 (up to two decimals).`);
-        }
         const currency = text(formData, `${type}.currency`) as Currency;
         if (!currencies.includes(currency)) return failed(`Pick a currency for the ${label} quote.`);
         const title = text(formData, `${type}.title`);
-        const description = text(formData, `${type}.description`);
         if (!title) return failed(`Enter a title for the ${label} quote.`);
 
-        const nightsText = text(formData, `${type}.nights`);
-        const nights = Number(nightsText);
-        if (!/^\d+$/.test(nightsText) || nights < 1 || nights > MAX_NIGHTS) {
-            return failed(`Enter the number of nights for the ${label} quote (1–${MAX_NIGHTS}).`);
-        }
-        const checkIn = text(formData, `${type}.checkIn`);
-        const checkOut = text(formData, `${type}.checkOut`);
-        if (!isIsoDate(checkIn) || !isIsoDate(checkOut) || checkOut <= checkIn) {
-            return failed(`Pick the check-in and check-out dates for the ${label} quote.`);
-        }
-        if (!description) return failed(`Enter the accommodation description for the ${label} quote.`);
+        const readLines = priceLineReader(formData, type, currency);
+        const legs = readLegs(formData, type, readLines);
+        if ("error" in legs) return failed(legs.error);
+        const checkIn = legs.legs.map((l) => l.startDate).sort()[0];
+        const checkOut = legs.legs.map((l) => l.endDate).sort().at(-1)!;
+        const nights = nightsBetween(checkIn, checkOut);
+        if (nights > MAX_NIGHTS) return failed(`The ${label} quote's trip is longer than ${MAX_NIGHTS} nights. Check its dates.`);
+
+        const lines = readLines(`${type}.line`, `the ${label} quote's other charges`);
+        if ("error" in lines) return failed(lines.error);
+        const priceCents = [...legs.legs.flatMap((leg) => leg.priceLines ?? []), ...lines.lines].reduce(
+            (sum, line) => sum + line.amountCents,
+            0,
+        );
+        if (priceCents <= 0) return failed(`The ${label} price breakdown must add up to more than zero.`);
 
         const incentiveIds = [...new Set(formData.getAll(`${type}.incentives`).map(String))];
         tiers[type] = {
             priceCents,
+            priceLines: lines.lines,
             currency,
             title,
+            legs: legs.legs,
             nights,
             checkIn,
             checkOut,
-            duration: formatStay(nights, checkIn, checkOut),
-            description,
+            duration: formatSpan(checkIn, checkOut),
             incentiveIds,
         };
     }
@@ -179,11 +324,27 @@ async function buildQuoteEmail(formData: FormData) {
     if (catalog.length !== allIds.length) return failed("One of the selected incentives no longer exists.");
     const byId = new Map(catalog.map((c) => [c.id, c]));
 
+    const priceLine = (line: StoredPriceLine) => ({
+        label: line.label,
+        amount: line.amountCents / 100,
+        original: line.original && {
+            amount: line.original.amountCents / 100,
+            currency: line.original.currency,
+            usdToCad: line.original.usdToCad,
+        },
+    });
     const layer = (type: QuoteType): QuoteLayer => ({
         price: { price: tiers[type].priceCents / 100, currency: tiers[type].currency },
+        priceLines: tiers[type].priceLines.map(priceLine),
         title: tiers[type].title,
         duration: tiers[type].duration,
-        description: tiers[type].description,
+        legs: tiers[type].legs.map((leg) => ({
+            kind: leg.kind,
+            title: leg.title,
+            dates: formatSpan(leg.startDate, leg.endDate),
+            details: leg.details,
+            priceLines: leg.priceLines?.map(priceLine),
+        })),
         authformLink: tierPlaceholders[type].authFormLink,
         imageUrl: tierImageSrc(type),
         incentives: tiers[type].incentiveIds.map((id): Incentive => {
@@ -202,6 +363,7 @@ async function buildQuoteEmail(formData: FormData) {
             phone: currentAgent.phone,
             schedule: currentAgent.schedule ?? "",
         },
+        summary,
         promo: layer("promo"),
         upgrade: layer("upgrade"),
         hailMary: layer("hailMary"),
@@ -214,7 +376,7 @@ async function buildQuoteEmail(formData: FormData) {
         colorScheme: chosenTheme.colorScheme,
     });
 
-    return { currentAgent, guestName, guestEmail, guestProfileNum, tiers, tierImageSrc, heroSrc, html };
+    return { currentAgent, guestName, guestEmail, guestProfileNum, summary, tiers, tierImageSrc, heroSrc, html };
 }
 
 export type PreviewState = { error?: string; html?: string };
@@ -230,10 +392,10 @@ export async function previewQuoteEmail(_prev: PreviewState, formData: FormData)
 
 // Saves the email (after the preview) and opens it under Past emails.
 export async function createQuoteEmail(_prev: FormState, formData: FormData): Promise<FormState> {
-    await requireAccount();
+    const account = await requireAccount();
     const built = await buildQuoteEmail(formData);
     if ("error" in built) return { error: built.error };
-    const { currentAgent, guestName, guestEmail, guestProfileNum, tiers, tierImageSrc, heroSrc, html } = built;
+    const { currentAgent, guestName, guestEmail, guestProfileNum, summary, tiers, tierImageSrc, heroSrc, html } = built;
 
     const emailId = await db.transaction(async (tx) => {
         // Match on profile number so the same guest isn't stored twice.
@@ -245,8 +407,11 @@ export async function createQuoteEmail(_prev: FormState, formData: FormData): Pr
 
         const [e] = await tx
             .insert(email)
-            .values({ guestId: g.id, agentId: currentAgent.id, guestName, guestEmail, html, heroSrc })
+            .values({ guestId: g.id, agentId: currentAgent.id, guestName, guestEmail, html, heroSrc, summary: summary || null })
             .returning({ id: email.id });
+
+        // The saved progress is done with once its email is made.
+        await tx.delete(quoteDraft).where(eq(quoteDraft.accountId, account.id));
 
         for (const type of quoteTypes) {
             const t = tiers[type];
@@ -262,7 +427,8 @@ export async function createQuoteEmail(_prev: FormState, formData: FormData): Pr
                     checkIn: t.checkIn,
                     checkOut: t.checkOut,
                     duration: t.duration,
-                    description: t.description,
+                    legs: t.legs,
+                    priceLines: t.priceLines,
                     imageSrc: tierImageSrc(type),
                     authFormLink: tierPlaceholders[type].authFormLink,
                 })
@@ -466,7 +632,7 @@ export async function saveTheme(_prev: FormState, formData: FormData): Promise<F
         if (file.size > themeImageMaxBytes) {
             return fail(`The ${label} must be ${themeImageMaxLabel} or smaller. Choose a different file.`);
         }
-        const data = await prepareThemeImage(file, slot);
+        const data = await prepareThemeImage(file, slot, parseCrop(formData.get(`crop.${slot}`)));
         if (!data) return fail(`The ${label} couldn't be read as a picture. Choose a different file.`);
         const uploadId = randomUUID();
         uploads.push({ id: uploadId, contentType: "image/jpeg", data });
@@ -636,6 +802,121 @@ export async function deleteIncentive(incentiveId: string): Promise<{ error?: st
     revalidatePath("/incentives", "layout");
     revalidatePath("/");
     redirect("/incentives");
+}
+
+export type FillState = { error?: string; fill?: QuoteFill };
+
+// Reads the text an agent pasted for each tier with Claude and returns what
+// to fill into the form, with a trip summary. Nothing is saved: the form
+// fills in, and the agent checks it before previewing.
+export async function fillQuoteWithClaude(texts: Record<QuoteType, string>): Promise<FillState> {
+    await requireAccount();
+    const clean = {} as Record<QuoteType, string>;
+    for (const type of quoteTypes) {
+        const value = typeof texts?.[type] === "string" ? texts[type] : "";
+        if (value.length > PASTE_MAX) {
+            return { error: `The ${tierLabels[type]} text is too long (${PASTE_MAX.toLocaleString("en-US")} characters max). Paste only the quote.` };
+        }
+        clean[type] = value;
+    }
+    if (quoteTypes.every((type) => !clean[type].trim())) return { error: "Paste a quote into at least one of the tabs first." };
+    try {
+        return { fill: await fillFromText(clean, toIsoDate(new Date())) };
+    } catch (err) {
+        if (err instanceof ClaudeError) return { error: err.message };
+        throw err;
+    }
+}
+
+// What the summary is written from: everything in the quote form, tier by
+// tier (its title, legs, price breakdown, ticked incentives and pasted text).
+export type SummaryInput = {
+    tier: QuoteType;
+    title: string;
+    currency: string;
+    legs: {
+        kind: string;
+        title: string;
+        startDate: string;
+        endDate: string;
+        details: string;
+        priceLines: { label: string; amount: string; currency: string }[];
+        // Its price is part of another part's.
+        priceIncluded?: boolean;
+    }[];
+    // Charges not tied to one part.
+    priceLines: { label: string; amount: string; currency: string }[];
+    incentiveIds: string[];
+    pastedText: string;
+}[];
+
+export type SummaryState = { error?: string; summary?: string };
+
+// Writes the trip summary with Claude from the whole form. Only when the
+// agent asks: by then the three quotes are filled in.
+export async function writeTripSummary(trip: SummaryInput): Promise<SummaryState> {
+    await requireAccount();
+    if (!Array.isArray(trip)) return { error: "Fill in the quotes first." };
+    const tiers = trip.filter((t) => quoteTypes.includes(t?.tier));
+    const hasTrip = tiers.some((t) => t.title?.trim() || t.legs?.some((leg) => leg.title?.trim()) || t.pastedText?.trim());
+    if (!hasTrip) return { error: "Fill in at least one quote first." };
+
+    // Incentives are looked up here, so their wording is what the email says.
+    const ids = [...new Set(tiers.flatMap((t) => (Array.isArray(t.incentiveIds) ? t.incentiveIds.map(String) : [])))];
+    const catalog = ids.length
+        ? await db
+              .select({ id: incentiveType.id, title: incentiveType.title, description: incentiveType.description })
+              .from(incentiveType)
+              .where(inArray(incentiveType.id, ids))
+        : [];
+    const byId = new Map(catalog.map((c) => [c.id, c]));
+    const context = tiers.map((t) => ({
+        option: tierLabels[t.tier],
+        title: t.title,
+        currency: t.currency,
+        legs: t.legs,
+        otherCharges: t.priceLines,
+        incentives: (t.incentiveIds ?? []).flatMap((id) => {
+            const c = byId.get(String(id));
+            return c ? [{ title: c.title, description: c.description ?? "" }] : [];
+        }),
+        pastedText: t.pastedText,
+    }));
+    if (JSON.stringify(context).length > SUMMARY_CONTEXT_MAX) {
+        return { error: "There's too much in the form to summarize. Shorten the pasted text." };
+    }
+    try {
+        const summary = await writeSummary(context);
+        if (!summary) return { error: "Claude needs more about the trip to write a summary. Add the quotes' details first." };
+        return { summary: summary.slice(0, SUMMARY_MAX) };
+    } catch (err) {
+        if (err instanceof ClaudeError) return { error: err.message };
+        throw err;
+    }
+}
+
+export type SaveDraftState = { error?: string; savedAt?: Date };
+
+// "Save progress": keeps the whole quote form, finished or not, so it's
+// there again next time the person opens the quote page. Each person has one
+// saved form; saving replaces it. It's removed when its email is made, or
+// when the form is cleared.
+export async function saveQuoteDraft(raw: unknown): Promise<SaveDraftState> {
+    const account = await requireAccount();
+    const data = reviveSavedQuote(raw);
+    const label =
+        data.guestName.trim() || data.tiers.promo.title.trim() || data.guestProfileNum.trim() || "Untitled trip";
+    await db.transaction(async (tx) => {
+        await tx.delete(quoteDraft).where(eq(quoteDraft.accountId, account.id));
+        await tx.insert(quoteDraft).values({ accountId: account.id, label, data });
+    });
+    return { savedAt: new Date() };
+}
+
+// "Clear": removes the person's saved form.
+export async function clearQuoteDraft(): Promise<void> {
+    const account = await requireAccount();
+    await db.delete(quoteDraft).where(eq(quoteDraft.accountId, account.id));
 }
 
 export type DraftState = { error?: string; needsSignIn?: boolean };

@@ -2,7 +2,7 @@ import "server-only";
 import { db } from "@/db";
 import { changeLog } from "@/db/schema";
 
-// Records who changed an incentive or theme. Each change is written to the
+// Records who changed an incentive, theme or shared setting. Each change is written to the
 // change_log table (the lasting record, shown in the app) and printed as one
 // "[change] ..." line on stdout, so it also shows up in the server's logs,
 // e.g. `journalctl -u <service> | grep '\[change\]'`.

@@ -1,7 +1,8 @@
 import { connection } from "next/server";
 import { Suspense } from "react";
-import { getAgent } from "@/db/queries";
+import { getAgent, getUsdToCad } from "@/db/queries";
 import { AgentForm } from "./agent-form";
+import { RateForm } from "./rate-form";
 
 async function AgentFormLoader() {
     await connection();
@@ -21,12 +22,18 @@ async function AgentFormLoader() {
     );
 }
 
+async function RateFormLoader() {
+    await connection();
+    return <RateForm usdToCad={await getUsdToCad()} />;
+}
+
 export default function SettingsPage() {
     return (
         <main className="flex flex-col gap-5">
             <h1 className="text-2xl font-semibold text-[#14304f]">Settings</h1>
             <Suspense fallback={<p className="text-sm text-zinc-500">Loading…</p>}>
                 <AgentFormLoader />
+                <RateFormLoader />
             </Suspense>
         </main>
     );

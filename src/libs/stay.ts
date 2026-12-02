@@ -50,4 +50,17 @@ export function formatStay(nights: number, checkIn: string, checkOut: string): s
     return `${nights} ${nights === 1 ? "night" : "nights"} · ${formatStayDates(checkIn, checkOut)}`;
 }
 
+// "Mar 19, 2027".
+export function formatDay(iso: string): string {
+    return part(iso, { month: "short", day: "numeric", year: "numeric" });
+}
+
+// A stretch of days as shown in the email: "5 nights · Mar 12–17, 2027", or
+// just "Mar 19, 2027" when it starts and ends on the same day (a flight, or
+// a trip that's only a flight). Used for each leg and for the whole trip.
+export function formatSpan(start: string, end: string): string {
+    const nights = nightsBetween(start, end);
+    return nights > 0 ? formatStay(nights, start, end) : formatDay(start);
+}
+
 export const MAX_NIGHTS = 365;

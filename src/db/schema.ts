@@ -9,6 +9,29 @@ import {
     unique,
 } from "drizzle-orm/sqlite-core";
 import { quoteTypes } from "../libs/tiers";
+import type { LegKind } from "../libs/types";
+import type { Currency } from "../libs/tiers";
+import type { SavedQuote } from "../libs/quote-draft";
+
+// One leg of a quote as stored: its dates as "YYYY-MM-DD" (end equal to
+// start for a single-day leg such as a flight).
+export type StoredLeg = {
+    kind: LegKind;
+    title: string;
+    startDate: string;
+    endDate: string;
+    details: string;
+    // What this part costs (missing on quotes made before parts had prices).
+    priceLines?: StoredPriceLine[];
+};
+// A breakdown line as stored: its amount in the quote's currency. A line
+// charged in the other currency also keeps what it was charged and the rate
+// it was converted at (1 USD = usdToCad CAD), which the email shows.
+export type StoredPriceLine = {
+    label: string;
+    amountCents: number;
+    original?: { amountCents: number; currency: Currency; usdToCad: number };
+};
 
 const createdAt = () =>
     integer("created_at", { mode: "timestamp" })
@@ -71,6 +94,9 @@ export const email = sqliteTable(
         // The banner shown at the top of the email: an uploaded image
         // ("/uploads/<id>") or the default one.
         heroSrc: text("hero_src"),
+        // The trip summary shown under the banner. Null when there's none,
+        // and on emails made before it existed.
+        summary: text("summary"),
         sentAt: integer("sent_at", { mode: "timestamp" }),
         // Set once the matching activity has been created in ClientBase.
         // Rows with sent_at set and this null still need syncing.
@@ -103,8 +129,17 @@ export const quoteLayer = sqliteTable(
         checkOut: text("check_out"),
         // The nights and dates as shown in the email, e.g. "5 nights · Mar 12–17, 2027".
         duration: text("duration"),
-        // The accommodation description.
+        // The accommodation description. Only on quotes made before quotes
+        // had legs (the single leg's details took its place).
         description: text("description"),
+        // The parts of the trip in order (a hotel stay, a cruise, a flight),
+        // as JSON. Null only on quotes made before quotes had legs, which
+        // were one stay (title, dates and description above).
+        legs: text("legs", { mode: "json" }).$type<StoredLeg[]>(),
+        // The price breakdown shown above the total, as JSON; amounts in
+        // cents, summing to price_cents. Null only on quotes made before the
+        // breakdown was required.
+        priceLines: text("price_lines", { mode: "json" }).$type<StoredPriceLine[]>(),
         authFormLink: text("auth_form_link"),
         imageSrc: text("image_src"),
     },
@@ -117,6 +152,43 @@ export const quoteLayer = sqliteTable(
         check("quote_layer_price_ck", sql`${t.priceCents} >= 0`),
         check("quote_layer_currency_ck", sql`length(${t.currency}) = 3`),
     ],
+);
+
+// Settings shared by everyone, one row each, by key. So far only
+// "usdToCad": the exchange rate new quotes start with, e.g. "1.30" (see
+// libs/exchange.ts). A missing row means the default.
+export const appSetting = sqliteTable("app_setting", {
+    key: text("key").primaryKey(),
+    value: text("value").notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp" })
+        .notNull()
+        .default(sql`(unixepoch())`)
+        .$onUpdate(() => new Date()),
+});
+
+// A quote form saved part way ("Save progress"), put back when its person
+// next opens the quote page. One per person (saving replaces it); deleted
+// when its email is made or the form is cleared.
+// The form's contents are kept as they were (libs/quote-draft.ts's
+// SavedQuote), unchecked: they're checked when the email is made.
+export const quoteDraft = sqliteTable(
+    "quote_draft",
+    {
+        id: integer("id").primaryKey({ autoIncrement: true }),
+        accountId: text("account_id")
+            .notNull()
+            .references(() => microsoftAccount.id, { onDelete: "cascade" }),
+        // What it's of, for anyone looking in the database: the guest's name,
+        // or the Base quote's title.
+        label: text("label").notNull(),
+        data: text("data", { mode: "json" }).$type<SavedQuote>().notNull(),
+        createdAt: createdAt(),
+        updatedAt: integer("updated_at", { mode: "timestamp" })
+            .notNull()
+            .default(sql`(unixepoch())`)
+            .$onUpdate(() => new Date()),
+    },
+    (t) => [index("quote_draft_account_idx").on(t.accountId)],
 );
 
 // Images uploaded from the app (theme pictures and incentive icons), served
@@ -182,7 +254,8 @@ export const incentive = sqliteTable(
     (t) => [index("incentive_quote_layer_idx").on(t.quoteLayerId)],
 );
 
-// Who changed which incentive or theme, and how. Rows are only ever added.
+// Who changed which incentive, theme or shared setting, and how. Rows are
+// only ever added.
 // The person's name and email and the item's name are copied in, so the log
 // still reads correctly after someone's account or the item itself is gone
 // (hence no foreign keys). See libs/change-log.ts.
@@ -193,8 +266,8 @@ export const changeLog = sqliteTable(
         accountId: text("account_id").notNull(),
         accountName: text("account_name").notNull(),
         accountEmail: text("account_email").notNull(),
-        entityType: text("entity_type", { enum: ["incentive", "theme"] }).notNull(),
-        // incentive_type.id, or theme.id as text.
+        entityType: text("entity_type", { enum: ["incentive", "theme", "setting"] }).notNull(),
+        // incentive_type.id, theme.id as text, or app_setting.key.
         entityId: text("entity_id").notNull(),
         entityName: text("entity_name").notNull(),
         action: text("action", { enum: ["created", "edited", "retired", "restored", "deleted"] }).notNull(),

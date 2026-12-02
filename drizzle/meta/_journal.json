@@ -71,6 +71,27 @@
       "when": 1795452467804,
       "tag": "0009_new_slayback",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1796164060857,
+      "tag": "0010_strange_carnage",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1796225914024,
+      "tag": "0011_tense_deathstrike",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1796228490568,
+      "tag": "0012_past_albert_cleary",
+      "breakpoints": true
     }
   ]
 }

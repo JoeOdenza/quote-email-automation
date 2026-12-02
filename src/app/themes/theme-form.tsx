@@ -6,6 +6,7 @@ import { deleteTheme, saveTheme, setThemeActive, type FormState } from "../actio
 import { DeleteControl, RetireButton, RetiredNotice } from "../ui/manage-buttons";
 import { Field, FormMessage, Input, Section, primaryButton } from "../ui/form";
 import { PreviewFrame } from "../ui/preview-frame";
+import { CropEditor, cropValue, croppedDataUrl, type CropRect } from "./crop-editor";
 import { withBasePath } from "@/libs/base-path";
 import { DEFAULT_COLOR_SCHEME, colorSchemes, swatchColors } from "@/libs/color-schemes";
 import { renderQuoteEmail } from "@/libs/render";
@@ -37,25 +38,6 @@ const imageWhere: Record<ThemeImageSlot, string> = {
     premium: "On the Premium quote card",
 };
 
-// Crops the chosen photo to the shape it shows at in the email, from the
-// centre, for the previews. (The server crops the saved copy itself, keeping
-// the most eye-catching part, so it can sit slightly differently.)
-async function croppedPreview(file: File, slot: ThemeImageSlot): Promise<string> {
-    const { width, height } = themeImageSize(slot);
-    const bitmap = await createImageBitmap(file);
-    const scale = Math.max(width / bitmap.width, height / bitmap.height);
-    const sw = width / scale;
-    const sh = height / scale;
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    canvas
-        .getContext("2d")!
-        .drawImage(bitmap, (bitmap.width - sw) / 2, (bitmap.height - sh) / 2, sw, sh, 0, 0, width, height);
-    bitmap.close();
-    return canvas.toDataURL("image/jpeg", 0.85);
-}
-
 // A grey box with the picture's name, for pictures not chosen yet.
 function placeholder(slot: ThemeImageSlot): string {
     const { width, height } = themeImageSize(slot);
@@ -63,25 +45,30 @@ function placeholder(slot: ThemeImageSlot): string {
     return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
 
+// A newly chosen photo, read in the browser so it can be positioned.
+type Chosen = { bitmap: ImageBitmap; crop: CropRect | null };
+
 function ImageField({
     slot,
     number,
     current,
-    preview,
+    chosen,
     error,
     required,
     onChange,
+    onCrop,
 }: {
     slot: ThemeImageSlot;
     number: number;
     current: string | null;
-    preview: string | null;
+    chosen: Chosen | null;
     error?: string;
     required: boolean;
     onChange: (event: ChangeEvent<HTMLInputElement>) => void;
+    onCrop: (crop: CropRect) => void;
 }) {
     const { width, height } = themeImageSize(slot);
-    const shown = preview ?? (current && withBasePath(current));
+    const shown = current && withBasePath(current);
     return (
         <fieldset className="overflow-hidden rounded-md border border-zinc-300">
             <legend className="sr-only">{themeImageLabels[slot]}</legend>
@@ -110,7 +97,13 @@ function ImageField({
                     />
                 </Field>
                 {error && <p className="text-xs text-red-700">{error}</p>}
-                {shown ? (
+                {chosen ? (
+                    <>
+                        <CropEditor bitmap={chosen.bitmap} width={width} height={height} onChange={onCrop} />
+                        {/* The part to keep, which the server crops to (libs/images.ts). */}
+                        {chosen.crop && <input type="hidden" name={`crop.${slot}`} value={cropValue(chosen.crop)} />}
+                    </>
+                ) : shown ? (
                     // eslint-disable-next-line @next/next/no-img-element -- local previews and uploads, shown as-is
                     <img
                         src={shown}
@@ -135,16 +128,23 @@ export function ThemeForm({ theme }: { theme: ThemeValues | null }) {
     const [state, action, pending] = useActionState<FormState, FormData>(saveTheme, {});
     const [name, setName] = useState(theme?.name ?? "");
     const [scheme, setScheme] = useState<string>(theme?.colorScheme ?? DEFAULT_COLOR_SCHEME);
+    const [chosen, setChosen] = useState<Partial<Record<ThemeImageSlot, Chosen>>>({});
     const [previews, setPreviews] = useState<Partial<Record<ThemeImageSlot, string>>>({});
     const [imageErrors, setImageErrors] = useState<Partial<Record<ThemeImageSlot, string>>>({});
 
+    // A chosen photo is read here (createImageBitmap applies its orientation
+    // tag, as the server does) and shown in a crop editor.
     async function onImageChange(slot: ThemeImageSlot, event: ChangeEvent<HTMLInputElement>) {
         const input = event.target;
         const file = input.files?.[0];
         const setError = (error?: string) => setImageErrors((all) => ({ ...all, [slot]: error }));
-        const setPreview = (src?: string) => setPreviews((all) => ({ ...all, [slot]: src }));
+        const choose = (photo?: Chosen) => {
+            chosen[slot]?.bitmap.close();
+            setChosen((all) => ({ ...all, [slot]: photo }));
+            setPreviews((all) => ({ ...all, [slot]: undefined }));
+        };
         setError(undefined);
-        if (!file) return setPreview(undefined);
+        if (!file) return choose(undefined);
 
         let error: string | undefined;
         if (!(themeImageTypes as readonly string[]).includes(file.type)) {
@@ -153,14 +153,22 @@ export function ThemeForm({ theme }: { theme: ThemeValues | null }) {
             error = `That file is over ${themeImageMaxLabel}. Choose a smaller one.`;
         } else {
             try {
-                return setPreview(await croppedPreview(file, slot));
+                return choose({ bitmap: await createImageBitmap(file), crop: null });
             } catch {
                 error = "That file couldn't be read as a picture. Choose a different one.";
             }
         }
         input.value = "";
-        setPreview(undefined);
+        choose(undefined);
         setError(error);
+    }
+
+    function onCrop(slot: ThemeImageSlot, crop: CropRect) {
+        const photo = chosen[slot];
+        if (!photo) return;
+        const { width, height } = themeImageSize(slot);
+        setChosen((all) => ({ ...all, [slot]: { ...photo, crop } }));
+        setPreviews((all) => ({ ...all, [slot]: croppedDataUrl(photo.bitmap, crop, width, height) }));
     }
 
     // Submitted by hand, rather than as the form's action, so the chosen
@@ -242,7 +250,7 @@ export function ThemeForm({ theme }: { theme: ThemeValues | null }) {
                             <>
                                 All four are required. JPG, PNG, GIF or WebP up to {themeImageMaxLabel} each.
                                 <br />
-                                Each is cropped to its shape and compressed for email.
+                                Drag each one to choose what&apos;s in frame; it&apos;s saved exactly as shown.
                             </>
                         )}
                     </p>
@@ -253,10 +261,11 @@ export function ThemeForm({ theme }: { theme: ThemeValues | null }) {
                                 slot={slot}
                                 number={index + 1}
                                 current={theme?.images[slot] ?? null}
-                                preview={previews[slot] ?? null}
+                                chosen={chosen[slot] ?? null}
                                 error={imageErrors[slot]}
                                 required={!theme}
                                 onChange={(event) => onImageChange(slot, event)}
+                                onCrop={(crop) => onCrop(slot, crop)}
                             />
                         ))}
                     </div>

@@ -1,9 +1,11 @@
 import "server-only";
 import { and, asc, count, desc, eq, inArray, sql } from "drizzle-orm";
 import { db } from ".";
-import { agent, changeLog, email, guest, incentive, incentiveType, quoteLayer, theme } from "./schema";
+import { agent, appSetting, changeLog, email, guest, incentive, incentiveType, quoteDraft, quoteLayer, theme } from "./schema";
 import { requireAccount } from "@/libs/session";
 import { quoteTypes } from "@/libs/tiers";
+import { reviveSavedQuote } from "@/libs/quote-draft";
+import { DEFAULT_USD_TO_CAD, parseRate } from "@/libs/exchange";
 
 // Every query checks for a signed-in, allowed Microsoft account first, so no
 // page or action can read data without one, whatever proxy.ts lets through.
@@ -14,6 +16,28 @@ export async function getAgent() {
     const account = await requireAccount();
     const [row] = await db.select().from(agent).where(eq(agent.accountId, account.id));
     return row ?? null;
+}
+
+// The signed-in person's saved quote form ("Save progress"), or null if
+// there's none. There's one at most; the newest wins if an older version of
+// the app left several.
+export async function getQuoteDraft() {
+    const account = await requireAccount();
+    const [row] = await db
+        .select({ data: quoteDraft.data, updatedAt: quoteDraft.updatedAt })
+        .from(quoteDraft)
+        .where(eq(quoteDraft.accountId, account.id))
+        .orderBy(desc(quoteDraft.updatedAt), desc(quoteDraft.id))
+        .limit(1);
+    return row ? { data: reviveSavedQuote(row.data), savedAt: row.updatedAt } : null;
+}
+
+// The exchange rate new quotes start with (1 USD = this many CAD), shared by
+// everyone and set in Settings.
+export async function getUsdToCad(): Promise<number> {
+    await requireAccount();
+    const [row] = await db.select({ value: appSetting.value }).from(appSetting).where(eq(appSetting.key, "usdToCad"));
+    return (row && parseRate(row.value)) || DEFAULT_USD_TO_CAD;
 }
 
 // The incentives agents can currently offer.

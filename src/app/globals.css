@@ -4,3 +4,23 @@
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
 }
+
+/* After the first Preview attempt (data-attempted on the quote form), every
+   required box that's still empty or invalid is outlined in red, until it's
+   filled in. Fields the browser checks itself use :invalid; the date pickers
+   and anything else checked by the form's own code set data-missing. */
+form[data-attempted] :is(input, select, textarea):invalid,
+form[data-attempted] [data-missing] {
+  border-color: #dc2626;
+  box-shadow: 0 0 0 3px rgb(220 38 38 / 0.15);
+}
+
+/* A closed section with something missing inside (e.g. a tier's Price while
+   its Trip is open) is outlined too, so it isn't missed. */
+form[data-attempted] details:not([open]):has(:is(input, select, textarea):invalid, [data-missing]) {
+  border-color: #dc2626;
+  box-shadow: 0 0 0 3px rgb(220 38 38 / 0.15);
+}
+form[data-attempted] details:not([open]):has(:is(input, select, textarea):invalid, [data-missing]) > summary {
+  color: #b91c1c;
+}
