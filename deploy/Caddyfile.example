@@ -9,6 +9,7 @@
 #   /travel/quote/*  → this app (quote emails), port 3100
 #   /sales/mail/*    → the sales mailing app, port 3000
 #   /booking-service/* → the booking service (port TBD)
+#   /schedule/*      → the schedule service (port TBD)
 #
 # The apps are built with their path as a Next.js basePath and expect it in
 # every request, so they use "handle", which passes the path on unchanged
@@ -28,6 +29,11 @@ mailing.odenzamarketing.com {
 
 	# TODO: set the booking service's real port.
 	handle /booking-service* {
+		reverse_proxy 127.0.0.1:PORT
+	}
+
+	# TODO: set the schedule service's real port.
+	handle /schedule* {
 		reverse_proxy 127.0.0.1:PORT
 	}
 
